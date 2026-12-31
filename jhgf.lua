@@ -5,6 +5,7 @@ local VirtualInputManager=game:GetService("VirtualInputManager")
 local Stats=game:GetService("Stats")
 local HttpService=game:GetService("HttpService")
 local LP=Players.LocalPlayer
+
 local LOG={}
 local MAX_LOG=300
 local function log(f,...)
@@ -39,7 +40,7 @@ function FileIO.read(p)
 end
 
 local CFG={
-    VERSION="v20.6-PERC-FIX",
+    VERSION="v20.7-ALLFIX",
     STATE_DIM=88, HIDDEN=128, ACTION_DIM=16,
     LR=3e-4, CLIP_EPS=0.2, ENTROPY=0.02, GAMMA=0.995, LAMBDA=0.95,
     MINIBATCH=32, EPOCHS=4,
@@ -187,7 +188,8 @@ function Network:ppo_update_yielding(transitions,cfg)
                 local ii=idx[k]; local tr=transitions[ii]
                 local probs,pc=self:forward_policy(tr.s)
                 local v,vc=self:forward_value(tr.s)
-                local pnew=(probs[tr.a]or 1e-12)+1e-12
+                local aidx=tr.a or 1
+                local pnew=(probs[aidx]or 1e-12)+1e-12
                 local logp_new=math.log(pnew)
                 local ratio=math.exp(logp_new-(tr.logp_old or 0))
                 local a=adv[ii]
@@ -197,7 +199,7 @@ function Network:ppo_update_yielding(transitions,cfg)
                 local clipped_out=unc>clp
                 local dlogits={}
                 if clipped_out then for t=1,#probs do dlogits[t]=0 end
-                else for t=1,#probs do dlogits[t]=a*ratio*(probs[t]-(t==tr.a and 1 or 0)) end end
+                else for t=1,#probs do dlogits[t]=a*ratio*(probs[t]-(t==aidx and 1 or 0)) end end
                 local H=entropy(probs)
                 for t=1,#probs do dlogits[t]=dlogits[t]+cfg.ENTROPY*probs[t]*(math.log(probs[t]+1e-12)+H) end
                 local gp=self:backprop_policy(pc,dlogits)
@@ -441,7 +443,8 @@ local STATE={paused=true,auto=true,step=0,reward_acc=0,kl=0,entropy=0,
     last_act="WAIT",loaded_from_disk=false,last_evade_t=0,last_dash_t=0,
     last_block_t=0,reaction_mode=false,m1_attempts=0,m1_damage_events=0,
     last_attack_t=0,last_attack_type="",last_hit_taken_t=0,unstuck_t=0,
-    combo_counter=0,last_combo_t=0,serious_mode=false,serious_mode_t=0}
+    combo_counter=0,last_combo_t=0,serious_mode=false,serious_mode_t=0,
+    style="ADAPTIVE"}
 
 local ping=Ping.new()
 local net=Network.new(CFG.STATE_DIM,CFG.HIDDEN,CFG.ACTION_DIM)
@@ -536,6 +539,7 @@ end
 
 local function reward_from(prev,cur,action,style,cfg)
     if not prev or not cur then return 0,0 end
+    if type(action)~="string" then action="WAIT" end
     local dmg_dealt_raw=num(prev.opphp,100)-num(cur.opphp,100)
     local dmg_taken=num(prev.myhp,100)-num(cur.myhp,100)
     local now=os.clock()
@@ -565,7 +569,7 @@ local function reward_from(prev,cur,action,style,cfg)
             else r=r-0.10 end
         else r=r-0.15 end
     end
-    if action:find("SKILL") then
+    if action=="SKILL1_NORMAL_PUNCH" or action=="SKILL2_CONSECUTIVE" or action=="SKILL3_SHOVE" or action=="SKILL4_UPPERCUT" then
         if prev_dist<=cfg.SKILL_RANGE then
             if dmg_dealt>0 then r=r+1.5
             elseif prev.opp_rag_left>0.2 then r=r+0.40
@@ -804,28 +808,38 @@ local function react_now(lock,rel)
         STATE.unstuck_t=now; vin:release_dirs()
         if perc.self_cd.side_dash<=0 then
             vin:execute("DASH_SIDE",lock); perc.self_cd.side_dash=CFG.CD_SIDE_DASH; perc.self_cd.dash=CFG.CD_FRONT_BACK_DASH
-            STATE.last_act="UNSTUCK"; STATE.reaction_mode=true; return true
+            STATE.last_act="UNSTUCK"; STATE.reaction_mode=true
+            STATE.last_attack_t=now; STATE.last_attack_type="DASH_SIDE"
+            return true
         end
     end
     if lock.myrag and perc.self_cd.side_dash<=0 then
         vin:execute("DASH_SIDE",lock); perc.self_cd.side_dash=CFG.CD_SIDE_DASH; perc.self_cd.dash=CFG.CD_FRONT_BACK_DASH
-        STATE.last_act="RAGDOLL"; STATE.reaction_mode=true; return true
+        STATE.last_act="RAGDOLL"; STATE.reaction_mode=true
+        STATE.last_attack_t=now; STATE.last_attack_type="DASH_SIDE"
+        return true
     end
     if lock.opp_charging and dist<=CFG.M1_RANGE+2 and perc.self_cd.side_dash<=0 then
         vin:execute("DASH_SIDE",lock); perc.self_cd.side_dash=CFG.CD_SIDE_DASH; perc.self_cd.dash=CFG.CD_FRONT_BACK_DASH
-        STATE.last_act="DODGE"; STATE.reaction_mode=true; return true
+        STATE.last_act="DODGE"; STATE.reaction_mode=true
+        STATE.last_attack_t=now; STATE.last_attack_type="DASH_SIDE"
+        return true
     end
     if lock.opprag and num(lock.opp_rag_left,0)>0.15 and dist<=CFG.M1_RANGE and perc.self_cd.m1<=0 then
         vin:execute("M1",lock); perc.self_cd.m1=CFG.CD_M1_UNBLOCKABLE; STATE.last_attack_t=now; STATE.last_attack_type="M1"; STATE.m1_attempts=STATE.m1_attempts+1
-        STATE.last_act="PUNISH_M1"; STATE.reaction_mode=true; return true
+        STATE.last_act="PUNISH_M1"; STATE.reaction_mode=true
+        return true
     end
     if myhp<CFG.LOW_HP and not lock.serious_mode and perc.self_cd.awakening<=0 then
         vin:execute("AWAKENING",lock); perc.self_cd.awakening=CFG.CD_AWAKENING_DUR; STATE.serious_mode=true; STATE.serious_mode_t=now
-        STATE.last_act="SERIOUS"; STATE.reaction_mode=true; return true
+        STATE.last_act="SERIOUS"; STATE.reaction_mode=true
+        STATE.last_attack_t=now; STATE.last_attack_type="AWAKENING"
+        return true
     end
     if dist<=CFG.M1_RANGE and not lock.opprag and perc.self_cd.m1<=0 and myhp>5 then
         vin:execute("M1",lock); perc.self_cd.m1=CFG.CD_M1_UNBLOCKABLE; STATE.last_attack_t=now; STATE.last_attack_type="M1"; STATE.m1_attempts=STATE.m1_attempts+1
-        STATE.last_act="AUTO_M1"; STATE.reaction_mode=true; return true
+        STATE.last_act="AUTO_M1"; STATE.reaction_mode=true
+        return true
     end
     STATE.reaction_mode=false; return false
 end
@@ -841,11 +855,18 @@ local function run_decision()
     local lock=perc:tick(); local rel=relational(lock,CFG)
     emo=emotion(emo,rel,lock); STATE.style=emo.Style>0.5 and"AGGRESSIVE"or"PASIVE"
     local s=encode(lock,rel,emo,lock.ping_ms,CFG)
-    if STATE.paused or not STATE.auto then STATE.last_act="PAUSED"; prev_lock=lock; prev_state=s; return end
+    if STATE.paused or not STATE.auto then
+        STATE.last_act="PAUSED"
+        prev_lock=lock; prev_state=s
+        if type(prev_action)~="string" then prev_action="WAIT" end
+        return
+    end
     if react_now(lock,rel) then return end
     local probs=net:forward_policy(s); local v=net:forward_value(s)
     local mask=action_mask(lock,rel,CFG); local a_idx=sample_masked(probs,mask)
+    if type(a_idx)~="number" then a_idx=1 end
     local a_name=CFG.ACTIONS[a_idx] or "WAIT"
+    if type(a_name)~="string" then a_name="WAIT" end
     local dist=num(lock.flat_dist,999); local myhp=num(lock.myhp,100)
     if dist>30 then
         if perc.self_cd.dash<=0 and dist<=CFG.DASH_RANGE then a_name="DASH_FWD"; a_idx=10 else a_name="WALK_FORWARD"; a_idx=1 end
@@ -857,16 +878,24 @@ local function run_decision()
         elseif perc.self_cd.skill2<=0 then a_name="SKILL2_CONSECUTIVE"; a_idx=7
         else a_name="BLOCK"; a_idx=13 end
     end
-    if a_name=="M1" or a_name:find("SKILL") then vin:face_opponent(lock) end
+    if a_name=="M1" or a_name=="SKILL1_NORMAL_PUNCH" or a_name=="SKILL2_CONSECUTIVE" or a_name=="SKILL3_SHOVE" or a_name=="SKILL4_UPPERCUT" then
+        vin:face_opponent(lock)
+    end
     local reward,dmg_dealt=0,0
-    if prev_lock then reward,dmg_dealt=reward_from(prev_lock,lock,prev_action,STATE.style,CFG); STATE.reward_acc=STATE.reward_acc+reward end
+    if prev_lock and type(prev_action)=="string" then
+        reward,dmg_dealt=reward_from(prev_lock,lock,prev_action,STATE.style,CFG)
+        STATE.reward_acc=STATE.reward_acc+reward
+    end
     local done,terminal_r=detect_done(lock); reward=reward+terminal_r
     if prev_action=="M1" and dmg_dealt>0 then STATE.m1_damage_events=STATE.m1_damage_events+1; STATE.reward_acc=STATE.reward_acc+8.0; log("M1_HIT dmg=%d",dmg_dealt) end
-    if prev_state and prev_action then table.insert(buffer,{s=prev_state,a=prev_idx,r=reward,v_old=prev_v,logp_old=prev_logp,v_next=done and 0 or v,done=done}) end
+    if prev_state and prev_action and prev_idx then
+        table.insert(buffer,{s=prev_state,a=prev_idx,r=reward,v_old=prev_v or 0,logp_old=prev_logp or 0,v_next=done and 0 or (v or 0),done=done})
+    end
     if done then
         local now_d=os.clock()
         if now_d-last_done_t>2.0 then log("EPISODE myhp=%d opphp=%d",num(lock.myhp,0),num(lock.opphp,0)); last_done_t=now_d end
-        prev_lock=nil; prev_state=nil; prev_action=nil; prev_idx=nil; prev_logp=nil; prev_v=nil; return
+        prev_lock=nil; prev_state=nil; prev_action=nil; prev_idx=nil; prev_logp=nil; prev_v=nil
+        return
     end
     if a_name=="M1" then STATE.m1_attempts=STATE.m1_attempts+1 end
     vin:execute(a_name,lock)
