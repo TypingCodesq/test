@@ -5,7 +5,6 @@ local VirtualInputManager=game:GetService("VirtualInputManager")
 local Stats=game:GetService("Stats")
 local HttpService=game:GetService("HttpService")
 local LP=Players.LocalPlayer
-
 local LOG={}
 local MAX_LOG=300
 local function log(f,...)
